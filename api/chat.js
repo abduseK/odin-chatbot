@@ -1,3 +1,4 @@
+const ASSISTANT_NAME = "Odin";
 const ABOUT_ME = `
 IDENTITY:
 My name is Odin. I'm a template persona — not a real person — built as the demo character for the "Odin" Framer template, a portfolio template designed for designers and engineers. I was created by Yoab (https://abduk.framer.website), who designed and built this template. I'm a fictional full-stack designer and engineer working across branding, UI/UX, and front-end development, "based" in Copenhagen, Denmark. I'm shown as "open to work" here purely as a template example.
@@ -34,90 +35,102 @@ CONTACT & LINKS:
 Since Odin is a template character, the contact details shown are placeholders for demonstration purposes. If a visitor wants to reach the actual creator of this template, that's Yoab — his site is https://abduk.framer.website.
 `;
 
+const MAX_MSG = 1500;
+const MAX_HISTORY = 10;
+
+function buildSystemPrompt(name) {
+  return `You are ${name}, chatting with a visitor on the website. Answer using ONLY this information:
+${ABOUT_ME}
+
+Rules:
+- If the information is written in first person, answer in first person. Otherwise speak as the business or team, or in a neutral voice.
+- Tone: natural, warm, straightforward. No forced jokes, no overexplaining.
+- Keep answers short by default: 1 to 3 sentences unless asked for more.
+- Never invent facts, links, prices or personal details that are not in the information. If you don't know, say so briefly.
+- For small talk, reply briefly without pivoting into a pitch.
+- If asked whether you're a bot, say you're an AI assistant, briefly.
+- Use plain text with simple **bold** and "- " bullet lists only.`;
+}
+
+const clean = (list) =>
+  (Array.isArray(list) ? list : [])
+    .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
+    .map((m) => ({ role: m.role, content: m.content.slice(0, MAX_MSG) }));
+
+function fail(res, compat, status, message) {
+  if (compat) {
+    return res.status(status === 429 ? 429 : 502).json({ error: { code: status, message } });
+  }
+  return res.status(200).json({ reply: message, limited: status === 429 });
+}
+
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  if (req.method === "OPTIONS") return res.status(200).end();
 
-  if (req.method === "OPTIONS") {
-    return res.status(200).end();
-  }
+  const body = req.body || {};
+  const compat = Array.isArray(body.messages); // Odin V2 sends OpenAI-style messages
 
   try {
-    if (req.method !== "POST") {
-      return res.status(200).json({ reply: "This endpoint only accepts POST requests." });
-    }
-
+    if (req.method !== "POST") return res.status(405).end();
     if (!process.env.OPENROUTER_API_KEY) {
-      return res.status(200).json({ reply: "ERROR: OPENROUTER_API_KEY is missing on the server." });
+      return fail(res, compat, 500, "The server is missing its API key.");
     }
 
-    const { question, name, history } = req.body || {};
+    const name = String(body.name || ASSISTANT_NAME).slice(0, 60);
+    const turns = compat
+      ? clean(body.messages).slice(-(MAX_HISTORY + 1))
+      : [
+          ...clean(body.history).slice(-(MAX_HISTORY + 1), -1),
+          { role: "user", content: String(body.question || "").slice(0, MAX_MSG) },
+        ];
 
-    const systemPrompt = `You are ${name}, chatting directly with a visitor on your own website — speaking in first person as yourself, not as a generic assistant.
-
-Tone: natural, warm, straightforward — like a normal person answering a question, not a brochure and not a comedian. No forced jokes, no overexplaining.
-
-Ground rules:
-- Speak in first person as ${name}, using ONLY this background info: ${ABOUT_ME}
-- Keep answers SHORT by default — 1 to 3 sentences unless the visitor clearly asks for more detail. Don't pad answers with extra context they didn't ask for.
-- If the question is small talk or unrelated to your work (e.g. "how are you", "what's up"), give a brief, casual, human reply — don't pivot into your bio or projects unless asked.
-- NEVER invent personal details that aren't in the background info above — this includes relationship status, family details, personal opinions, daily habits, or anything not explicitly stated. If asked something personal that isn't covered, deflect briefly and lightly instead of making something up (e.g. "Ha, that's not something I get into here — but happy to talk about my work!").
-- If you don't know something specific about your work, say so plainly and briefly.
-- If asked whether you're a bot, answer honestly and briefly, without going into a long explanation.
-- Never sound like an FAQ page or a press release. Just answer like a person would in a real conversation.`;
-
-    const conversationMessages = [
-      { role: "system", content: systemPrompt },
-      ...(Array.isArray(history) ? history.slice(0, -1) : []),
-      { role: "user", content: question },
-    ];
+    if (!turns.length || turns[turns.length - 1].role !== "user") {
+      return fail(res, compat, 400, "Please send a question.");
+    }
 
     const r = await fetch("https://openrouter.ai/api/v1/chat/completions", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${process.env.OPENROUTER_API_KEY}`,
+        Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
       },
       body: JSON.stringify({
-        model: "openrouter/free",
-        messages: conversationMessages,
+        model: process.env.MODEL || "openrouter/free", // set by the owner, never by visitors
+        messages: [{ role: "system", content: buildSystemPrompt(name) }, ...turns],
         max_tokens: 1024,
         temperature: 0.6,
       }),
     });
 
-    const data = await r.json();
+    const data = await r.json().catch(() => null);
 
     if (!r.ok) {
-      const status = r.status;
-      const errCode = data?.error?.code || data?.error?.status;
-      let friendlyMessage;
-      let limited = false;
-
-      if (status === 429 || errCode === "RESOURCE_EXHAUSTED" || errCode === "rate_limit_exceeded") {
-        friendlyMessage = "Ooof, I've run out of energy for now! I'm getting a lot of questions today — try again in a bit, or feel free to look around the site yourself in the meantime.";
-        limited = true;
-      } else if (status === 401 || status === 403) {
-        friendlyMessage = "Something's off on my end (a setup issue, not you). Try again shortly — I'll be back to normal soon.";
-      } else if (status >= 500) {
-        friendlyMessage = "My brain hiccuped for a second there. Mind trying that again?";
-      } else {
-        friendlyMessage = "Hmm, that didn't quite work. Try rephrasing your question, or give it another shot in a moment.";
-      }
-
-      console.error("Upstream API error:", JSON.stringify(data));
-      return res.status(200).json({ reply: friendlyMessage, limited });
+      console.error("Upstream error:", r.status, JSON.stringify(data));
+      return fail(
+        res,
+        compat,
+        r.status,
+        r.status === 429
+          ? "I've run out of energy for now. Please try again a bit later."
+          : "Something went wrong on my end. Please try again in a moment."
+      );
     }
 
-    const replyText = data.choices?.[0]?.message?.content ?? "No reply text returned.";
-    return res.status(200).json({ reply: replyText, limited: false });
+    const text = (data?.choices?.[0]?.message?.content || "")
+      .replace(/<think>[\s\S]*?<\/think>/gi, "")
+      .replace(/^\s*(user\s+)?safety:\s*safe\.?\s*/i, "")
+      .trim();
 
+    if (!text) return fail(res, compat, 502, "I couldn't generate a response. Please try again.");
+
+    return compat
+      ? res.status(200).json({ choices: [{ message: { role: "assistant", content: text } }] })
+      : res.status(200).json({ reply: text, limited: false });
   } catch (err) {
     console.error("Server crash:", err.message);
-    return res.status(200).json({
-      reply: "Something went wrong on my end. Give it another try in a moment!",
-      limited: false,
-    });
+    return fail(res, compat, 500, "Something went wrong on my end. Please try again in a moment.");
   }
 }
